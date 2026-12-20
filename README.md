@@ -17,8 +17,11 @@ with draw i using seed 42 + i).
   (file `All_Tweets_Ghana_2020_Elections_L.csv`, 99,356 tweets).
 * **2024:** collected with the twitterapi.io API (11 hashtags, 1 Oct - 31 Dec 2024).
   Full tweet content is not redistributed; `data/tweet_ids_2024.txt` lists the 14,030 unique
-  tweet IDs so the corpus can be re-collected. Set your own key in the environment variable
-  `TWITTERAPI_IO_KEY` before running the collection scripts.
+  tweet IDs for reference. The original collection script targets the retired service.
+  To extend an existing corpus, run `twitterapi_topup_2024.py` in its data folder with
+  `BLIPBIRD_API_KEY` set. It overrides `TWITTERAPI_IO_KEY` for that script only.
+  Search is billed on returned records, including duplicates. `--max-new` limits
+  additions to the corpus, not the bill. A new search may yield a different sample.
 
 ## Pipeline (run from one folder holding the scripts and data files)
 | Step | Script | Output |

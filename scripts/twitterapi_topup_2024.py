@@ -1,11 +1,11 @@
 """
 twitterapi_topup_2024.py
 ========================
-OPTIONAL top-up collector for the 2024 Ghana election corpus via twitterapi.io.
+OPTIONAL top-up collector for the 2024 Ghana election corpus using advanced search.
 
 Run this ONLY if you decide to expand the 2024 dataset beyond the current 12,800
 unique tweets to narrow the size asymmetry with the 2020 corpus (99,356 tweets).
-At $0.15 per 1,000 tweets, doubling to ~25k costs roughly $2.
+Search charges apply before deduplication, including posts already in the corpus.
 
 WHAT IT DOES
 ------------
@@ -17,23 +17,17 @@ WHAT IT DOES
 
 SAFETY / COST CONTROL
 ---------------------
-  - Hard cap via --max-new (default 15,000) so you cannot overspend by accident.
+  - Limit additions via --max-new (default 15,000). This is not a spending cap.
   - Prints a running cost estimate.
   - Stops as soon as the cap is hit or all hashtags are exhausted.
 
 SETUP
 -----
   1) Set your API key as an environment variable (do NOT hard-code it):
-       PowerShell:  $env:TWITTERAPI_IO_KEY = "your_key_here"
+       PowerShell:  $env:BLIPBIRD_API_KEY = "your_key_here"
   2) pip install requests
-  3) cd C:\\Users\\Sanchez\\Downloads\\Downloads\\Research600\\XScrape
+  3) From the folder holding the corpus:
      python twitterapi_topup_2024.py --max-new 15000
-
-NOTE
-----
-twitterapi.io endpoint shapes can change. The request/parse section is isolated
-in fetch_page() and parse_tweets() so you can adjust field names in one place if
-the API response differs from what is assumed here.
 """
 
 import os
@@ -47,7 +41,7 @@ from datetime import datetime
 import requests
 
 
-BASE_DIR = r"C:\Users\Sanchez\Downloads\Downloads\Research600\XScrape"
+BASE_DIR = os.getcwd()
 
 HASHTAGS = [
     "#GhanaDecides2024", "#GhanaElections2024", "#NPP2024", "#NDC2024",
@@ -58,10 +52,13 @@ HASHTAGS = [
 START_DATE = "2024-10-01"
 END_DATE = "2024-12-31"
 
-COST_PER_1000 = 0.15  # USD
-
-# twitterapi.io advanced search endpoint (adjust if your plan differs)
-API_URL = "https://api.twitterapi.io/twitter/tweet/advanced_search"
+def reader():
+    """Select an endpoint, credential and rate together, never retry on another host."""
+    key = os.environ.get("BLIPBIRD_API_KEY", "").strip()
+    if key:
+        return "https://api.blipbird.com/twitter/tweet/advanced_search", key, 0.30
+    return ("https://api.twitterapi.io/twitter/tweet/advanced_search",
+            os.environ.get("TWITTERAPI_IO_KEY", "").strip(), 0.15)
 
 
 def load_existing_corpus():
@@ -84,7 +81,7 @@ def load_existing_corpus():
     return tweets, seen, latest
 
 
-def fetch_page(query, cursor, api_key):
+def fetch_page(query, cursor, url, api_key):
     """Fetch one page of results. Returns (json_or_None, error_or_None)."""
     headers = {"X-API-Key": api_key}
     params = {
@@ -94,17 +91,26 @@ def fetch_page(query, cursor, api_key):
     if cursor:
         params["cursor"] = cursor
     try:
-        r = requests.get(API_URL, headers=headers, params=params, timeout=30)
+        r = requests.get(url, headers=headers, params=params, timeout=30, allow_redirects=False)
         if r.status_code != 200:
-            return None, f"HTTP {r.status_code}: {r.text[:200]}"
-        return r.json(), None
+            return None, f"HTTP {r.status_code}"
+        data = r.json()
+        if not isinstance(data, dict) or data.get("status") == "error":
+            return None, "Search failed"
+        posts = data.get("tweets", data.get("data"))
+        if not isinstance(posts, list) or not all(isinstance(t, dict) for t in posts):
+            return None, "Unexpected search results"
+        cursor = data.get("next_cursor") or data.get("cursor") or ""
+        if not isinstance(cursor, str) or (data.get("has_next_page") and not cursor):
+            return None, "Invalid search cursor"
+        return data, None
     except requests.RequestException as e:
         return None, str(e)
 
 
 def parse_tweets(payload):
     """Extract (tweets_list, next_cursor, has_next) from an API payload."""
-    tweets = payload.get("tweets") or payload.get("data") or []
+    tweets = payload.get("tweets", payload.get("data"))
     next_cursor = payload.get("next_cursor") or payload.get("cursor") or ""
     has_next = payload.get("has_next_page", bool(next_cursor))
     return tweets, next_cursor, has_next
@@ -117,44 +123,49 @@ def tweet_id_of(t):
 def main():
     ap = argparse.ArgumentParser(description="Optional top-up collector for 2024 Ghana tweets.")
     ap.add_argument("--max-new", type=int, default=15000,
-                    help="Hard cap on NEW unique tweets to add (cost control).")
+                    help="Limit on unique additions, not on billable results.")
     ap.add_argument("--per-hashtag-pages", type=int, default=50,
                     help="Max pages to pull per hashtag before moving on.")
     ap.add_argument("--sleep", type=float, default=0.5,
                     help="Seconds to sleep between API calls (politeness / rate limits).")
     args = ap.parse_args()
 
-    api_key = os.environ.get("TWITTERAPI_IO_KEY", "").strip()
+    if args.max_new <= 0 or args.per_hashtag_pages <= 0:
+        ap.error("Both result and page limits must be positive")
+    url, api_key, rate = reader()
     if not api_key:
-        raise SystemExit(
-            "[error] Set your API key first:\n"
-            '  PowerShell:  $env:TWITTERAPI_IO_KEY = "your_key_here"'
-        )
+        raise SystemExit("[error] Set BLIPBIRD_API_KEY to enable paid top-up searches.")
 
     tweets, seen_ids, _ = load_existing_corpus()
     start_count = len(seen_ids)
-    new_added = 0
+    new_added = returned = billable = 0
 
-    print(f"[plan] Target: up to {args.max_new:,} NEW unique tweets "
-          f"(est. max cost ${args.max_new/1000*COST_PER_1000:.2f}).")
+    print(f"[plan] Up to {args.max_new:,} new ids. Estimated rate: ${rate:.2f}/1,000 returned posts.")
     print(f"[plan] Window: {START_DATE} .. {END_DATE} across {len(HASHTAGS)} hashtags.\n")
 
-    stop = False
+    partial = stop = False
     for tag in HASHTAGS:
         if stop:
             break
         query = f"{tag} since:{START_DATE} until:{END_DATE}"
         cursor = ""
+        cursors = set()
         print(f"[hash] {tag}")
         for page in range(args.per_hashtag_pages):
-            payload, err = fetch_page(query, cursor, api_key)
+            payload, err = fetch_page(query, cursor, url, api_key)
             if err:
-                print(f"       [warn] {err}")
+                if not new_added:
+                    raise SystemExit(f"[error] {err}")
+                print(f"       [warn] {err}. Saving partial results.")
+                partial = stop = True
                 break
             page_tweets, cursor, has_next = parse_tweets(payload)
+            # Each successful Blipbird search costs at least one result.
+            billable += max(1, len(page_tweets)) if url.startswith("https://api.blipbird.com/") else len(page_tweets)
             if not page_tweets:
                 break
 
+            returned += len(page_tweets)
             page_new = 0
             for t in page_tweets:
                 tid = tweet_id_of(t)
@@ -169,25 +180,31 @@ def main():
                     break
 
             print(f"       page {page+1}: +{page_new} new "
-                  f"(total new: {new_added:,}, est. cost ${new_added/1000*COST_PER_1000:.2f})")
+                  f"(total new: {new_added:,}, est. cost ${billable/1000*rate:.4f})")
 
             if stop or not has_next or not cursor:
                 break
+            if cursor in cursors:
+                partial = True
+                print("       [warn] Repeated cursor, stopping this hashtag")
+                break
+            cursors.add(cursor)
             time.sleep(args.sleep)
 
     # Save merged corpus
-    stamp = datetime.now().strftime("%Y%m%d_%H%M")
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     out_path = os.path.join(BASE_DIR, f"ghana_2024_tweets_{stamp}_merged.json")
-    with open(out_path, "w", encoding="utf-8") as f:
+    with open(out_path, "x", encoding="utf-8") as f:
         json.dump(tweets, f, ensure_ascii=False, indent=2)
 
     print("\n" + "=" * 64)
-    print("TOP-UP COMPLETE")
+    print("TOP-UP PARTIAL" if partial else "TOP-UP COMPLETE")
     print("=" * 64)
     print(f"  Started with : {start_count:,} unique tweets")
     print(f"  Newly added  : {new_added:,}")
     print(f"  Now total    : {len(seen_ids):,} unique tweets")
-    print(f"  Est. cost    : ${new_added/1000*COST_PER_1000:.2f}")
+    print(f"  Returned     : {returned:,} before deduplication")
+    print(f"  Est. cost    : ${billable/1000*rate:.4f}")
     print(f"  Saved        : {out_path}")
     print("=" * 64)
     print("\nNext: re-run your 2024 network build on the merged file, then re-run")
